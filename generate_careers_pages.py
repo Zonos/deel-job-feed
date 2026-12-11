@@ -19,6 +19,30 @@ COMPANY_URL = "https://www.zonos.com"
 COMPANY_LOGO = "https://www.zonos.com/logo.png"  # Update with actual logo URL
 COMPANY_DESCRIPTION = "Zonos provides scalable technology to simplify the complexities of international commerce, making it accessible to everyone. We create trust in global trade."
 
+# Office locations as they appear concatenated onto scraped Deel titles
+# (e.g. "Senior Data ScientistSt.George UTFull-timeOn-site").
+# Each entry: (title pattern, city, state, country, display text)
+OFFICES = [
+    (r'St\.?\s*George(?:\s*,?\s*(?:UT|Utah))?', 'St. George', 'UT', 'US', 'St. George, UT'),
+    (r'Gold\s*Coast', 'Gold Coast', 'QLD', 'AU', 'Gold Coast, QLD'),
+    (r'Utrecht', 'Utrecht', '', 'NL', 'Utrecht, Netherlands'),
+]
+
+def detect_office(raw_title):
+    """Return (city, state, country, display) for an office named in a raw scraped title, or None"""
+    for pattern, city, state, country, display in OFFICES:
+        if re.search(pattern, raw_title, re.IGNORECASE):
+            return city, state, country, display
+    return None
+
+def detect_workplace(raw_title):
+    """Return 'on-site', 'hybrid' or 'remote' from the workplace suffix of a raw scraped title, or ''"""
+    match = re.search(r'(On[-\s]?site|Hybrid|Remote)\s*$', raw_title, re.IGNORECASE)
+    if not match:
+        return ''
+    value = match.group(1).lower()
+    return 'on-site' if value.startswith('on') else value
+
 def fetch_jobs():
     """Fetch jobs from the JSON feed"""
     try:
@@ -71,10 +95,10 @@ def fetch_jobs():
             city = job.get('city', job.get('location', ''))
             state = job.get('state', '')
             country = job.get('country', 'US')
-            if (not city or city.lower() == 'remote') and re.search(r'Gold\s*Coast', raw_title, re.IGNORECASE):
-                city = 'Gold Coast'
-                state = 'QLD'
-                country = 'AU'
+            workplace = job.get('workplace') or detect_workplace(raw_title)
+            office = detect_office(raw_title)
+            if (not city or city.lower() == 'remote') and office and workplace != 'remote':
+                city, state, country, _ = office
 
             # If we haven't seen this job, or this version has a better URL, use it
             if unique_key not in seen_urls or '/job-details/' in url:
@@ -85,6 +109,7 @@ def fetch_jobs():
                     'city': city,
                     'state': state,
                     'country': country,
+                    'workplace': workplace,
                     'jobtype': cleaned_job_type,
                     'date': job.get('date', job.get('date_posted', '')),
                     'description': cleaned_description,
@@ -111,11 +136,15 @@ def clean_job_title(title):
     title = re.sub(r'(?<=[a-zA-Z)])\s*St\.?\s*George\b.*$', '', title, flags=re.IGNORECASE)
     # Strip concatenated Australian city names (e.g. "Account ExecutiveGold Coast")
     title = re.sub(r'(?<=[a-zA-Z)])\s*Gold\s*Coast.*$', '', title, flags=re.IGNORECASE)
+    # Strip concatenated Dutch office name (e.g. "Solutions ArchitectUtrechtFull-timeOn-site")
+    title = re.sub(r'(?<=[a-zA-Z)])\s*Utrecht.*$', '', title, flags=re.IGNORECASE)
     # Strip concatenated salary suffix
     title = re.sub(r'\s*\$[\d,]+.*$', '', title)
-    # Strip concatenated job type without separator
-    title = re.sub(r'(?<=[a-zA-Z)])\s*Full[-\s]?time\b.*$', '', title, flags=re.IGNORECASE)
-    title = re.sub(r'(?<=[a-zA-Z)])\s*Part[-\s]?time\b.*$', '', title, flags=re.IGNORECASE)
+    # Strip concatenated job type without separator (may be followed directly by "On-site"/"Hybrid"/"Remote")
+    title = re.sub(r'(?<=[a-zA-Z)])\s*Full[-\s]?time(?=\b|On[-\s]?site|Hybrid|Remote).*$', '', title, flags=re.IGNORECASE)
+    title = re.sub(r'(?<=[a-zA-Z)])\s*Part[-\s]?time(?=\b|On[-\s]?site|Hybrid|Remote).*$', '', title, flags=re.IGNORECASE)
+    # Strip a workplace suffix glued directly onto the title (e.g. "Data AnalystOn-site")
+    title = re.sub(r'(?<=[a-z)])(?:On-site|Hybrid|Remote)$', '', title)
     # Handle bullet-separated format: <title><DeptName> - Department · <location>
     match = re.search(r'(?<=[a-z)])[A-Z][a-zA-Z]+\s*-\s*Department[\s·•]', title)
     if match:
@@ -212,24 +241,25 @@ def extract_location_parts(job):
     state = job.get('state', '').strip()
     country = job.get('country', 'US').strip()
 
+    workplace = job.get('workplace', '')
+
     # Check if remote
-    is_remote = city.lower() == 'remote' or 'remote' in job.get('title', '').lower()
+    is_remote = workplace == 'remote' or city.lower() == 'remote' or 'remote' in job.get('title', '').lower()
 
     # Try to extract location from jobtype or title if not already set
-    if not city or city.lower() == 'remote':
+    if (not city or city.lower() == 'remote') and workplace != 'remote':
         jobtype = job.get('jobtype', '')
         raw_title = job.get('title', '')
+        office = detect_office(raw_title)
         # Look for location patterns like "St.George UT" or "St. George, UT"
         location_match = re.search(r'(St\.?\s*George)\s*,?\s*(UT|Utah)', jobtype, re.IGNORECASE)
         if location_match:
             city = 'St. George'
             state = 'UT'
             is_remote = False
-        # Extract Gold Coast from concatenated title (e.g. "Account ExecutiveGold Coast")
-        elif re.search(r'Gold\s*Coast', raw_title, re.IGNORECASE):
-            city = 'Gold Coast'
-            state = 'QLD'
-            country = 'AU'
+        # Extract office from concatenated title (e.g. "Account ExecutiveGold Coast")
+        elif office:
+            city, state, country, _ = office
             is_remote = False
 
     return {
@@ -238,6 +268,16 @@ def extract_location_parts(job):
         'country': country,
         'is_remote': is_remote
     }
+
+def format_location_display(location_info):
+    """Human-readable office location for a job card / job page"""
+    city = location_info['city']
+    if not city or city.lower() == 'remote':
+        return "St. George, UT"  # Default to main office
+    for _, office_city, _, _, display in OFFICES:
+        if city == office_city:
+            return display
+    return f"{city}, {location_info['state']}" if location_info['state'] else city
 
 def generate_job_schema(job, job_url):
     """Generate JSON-LD schema for JobPosting"""
@@ -266,6 +306,9 @@ def generate_job_schema(job, job_url):
                 "addressCountry": location_info['country']
             }
         }
+        if not location_info['state']:
+            # e.g. Utrecht, NL has no region; omit the empty field
+            del location_schema['address']['addressRegion']
         applicant_location = None
 
     schema = {
@@ -306,10 +349,7 @@ def generate_job_page(job, index=0):
     location_info = extract_location_parts(job)
 
     # Format location display - show actual office location
-    if location_info['city'] and location_info['city'].lower() != 'remote':
-        location_display = f"{location_info['city']}, {location_info['state']}" if location_info['state'] else location_info['city']
-    else:
-        location_display = "St. George, UT"  # Default to main office
+    location_display = format_location_display(location_info)
 
     # Generate schema
     schema_json = generate_job_schema(job, job_url)
@@ -428,10 +468,7 @@ def generate_index_page(jobs):
 
         location_info = extract_location_parts(job)
         # Show the actual office location
-        if location_info['city'] and location_info['city'].lower() != 'remote':
-            location_display = f"{location_info['city']}, {location_info['state']}" if location_info['state'] else location_info['city']
-        else:
-            location_display = "St. George, UT"  # Default to main office
+        location_display = format_location_display(location_info)
 
         formatted_title = format_title_with_breaks(job.get('title', ''))
 
